@@ -131,7 +131,22 @@ def _search_query(query, location_id, category_id, price_min, price_max, filters
 
 
 def _search(query, location, category, price_min, price_max, filters, seller_type,
-            with_photos_only, delivery_only, title_only, radius, sort, page):
+            with_photos_only, delivery_only, title_only, radius, sort, page, link=None):
+    if link:
+        # a search link brings its own place, category, words and filters;
+        # the params given beside it win
+        query = query or link["query"]
+        location = location or link["location"]
+        category = category or link["category"]
+        price_min = price_min if price_min is not None else link["price_min"]
+        price_max = price_max if price_max is not None else link["price_max"]
+        filters = refs.merge_filters(link["filters"], filters)
+        seller_type = seller_type or link["seller_type"]
+        with_photos_only = with_photos_only or link["with_photos_only"]
+        delivery_only = delivery_only or link["delivery_only"]
+        title_only = title_only or link["title_only"]
+        radius = radius or link["radius"]
+        sort = link["sort"] if sort == "relevance" and link["sort"] else sort
     where = resolve_location(location)
     category_id = resolve_category(category)
     base = _search_query(query, where["id"], category_id, price_min, price_max, filters, seller_type,

@@ -62,6 +62,17 @@ class CategoryRefField(RefField):
         super().__init__(**kwargs)
 
 
+class SearchLinkField(RefField):
+    """An avito.ru search or category link -> its place, category, words and
+    every filter it carries (refs.parse_search_link)."""
+    resolver = staticmethod(refs.parse_search_link)
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("required", False)
+        kwargs.setdefault("load_default", None)
+        super().__init__(**kwargs)
+
+
 class FiltersField(StrippedString):
     """'110007:331253,2687:-50000' -> [[query key, value], ...] for the
     site's params[...] (refs.parse_filters)."""
@@ -92,8 +103,12 @@ class RubleField(fields.Integer):
 
 
 class AdsSearchSchema(BaseSchema):
+    link = SearchLinkField(metadata={
+        "description": "an avito.ru search or category link, as the site's address bar shows it: "
+                       "its place, category, search words and every filter it carries (rooms, brand, "
+                       "price, mileage, …) are used; the other params, when given too, win"})
     query = StrippedString(load_default=None, validate=_max_length(200), metadata={
-        "description": "words to search for (required unless category is given)"})
+        "description": "words to search for (required unless category or link is given)"})
     location = LocationRefField(metadata={
         "description": "where to search: a location id (637640), a place name (Казань), a slug (kazan) "
                        "or an avito.ru location link; all of Russia when omitted"})
@@ -120,12 +135,13 @@ class AdsSearchSchema(BaseSchema):
 
     @validates_schema
     def _check(self, data, **kwargs):
-        if not data.get("query") and not data.get("category"):
-            raise ValidationError("Give a query, a category, or both.", "query")
+        link = data.get("link") or {}
+        if not data.get("query") and not data.get("category") and not link.get("category") and not link.get("query"):
+            raise ValidationError("Give a query, a category or a search link.", "query")
         lo, hi = data.get("price_min"), data.get("price_max")
         if lo is not None and hi is not None and lo > hi:
             raise ValidationError("price_min must not exceed price_max.", "price_min")
-        if data.get("title_only") and not data.get("query"):
+        if data.get("title_only") and not data.get("query") and not link.get("query"):
             raise ValidationError("title_only needs a query.", "title_only")
 
 

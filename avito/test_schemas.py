@@ -27,7 +27,19 @@ def test_search_defaults():
     assert loaded == {"query": "bmw x5", "location": None, "category": None, "price_min": None,
                       "price_max": None, "filters": None, "seller_type": None, "with_photos_only": None,
                       "delivery_only": None, "title_only": None, "radius": None, "sort": "relevance",
-                      "page": 1}
+                      "page": 1, "link": None}
+
+
+def test_search_link_alone_is_a_search():
+    link = ("https://www.avito.ru/sankt-peterburg/kvartiry/sdam/na_dlitelnyy_srok-ASgBAgICAkSSA8gQ8AeQUg"
+            "?pmax=60000&f=ASgBAQICAkSSA8gQ8AeQUgFAzAgUjlk")
+    loaded = schemas.AdsSearchSchema().load({"link": link})
+    assert loaded["link"]["location"] == {"id": 653240}
+    assert loaded["link"]["category"] == {"slug": "kvartiry"}
+    assert loaded["link"]["price_max"] == 60000
+    assert ("params[550][]", "5703") in loaded["link"]["filters"]
+    assert "link" in errors(schemas.AdsSearchSchema, {"link": "https://www.avito.ru/moskva/avtomobili/bmw_x5_7726049894"})
+    assert "link" in errors(schemas.AdsSearchSchema, {"link": "https://www.ozon.ru/category/x"})
 
 
 def test_search_every_input_form():

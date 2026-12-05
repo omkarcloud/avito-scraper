@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -334,6 +335,22 @@ def test_search_sparse_cards():
     assert job["price"]["text"].startswith("до 6 800")
 
 
+def test_search_flat_cards_in_the_newer_layout():
+    # 2026-12-04: flats come with the spec line in two realty steps instead of
+    # AutoParamsStep, and flats for sale with the price per m² under the price
+    sale = P.parse_search(fixture("search_flats_spb_sale.json"))["results"]
+    first = sale[0]
+    assert first["price"]["amount"] == 5961729
+    assert first["price"]["per_unit_amount"] == 233793
+    assert first["price"]["per_unit_text"] == "233 793 ₽ за м²"
+    assert all(card["price"]["per_unit_amount"] for card in sale)
+    assert first["params_summary"] == "Сдан 3 кв. 2026 · От застройщика"
+    rent = P.parse_search(fixture("search_flats_spb_rent.json"))["results"]
+    assert rent[0]["params_summary"] == "Залог 100 000 ₽ · Без комиссии · ЖКУ 10 000 ₽ + счетчики"
+    assert all(card["params_summary"] for card in rent)
+    assert rent[0]["price"]["per_unit_amount"] is None and rent[0]["price"]["unit"] == "в месяц"
+
+
 def test_search_rejects_other_payloads():
     with pytest.raises(P.ParseError):
         P.parse_search({"result": []})
@@ -401,6 +418,27 @@ def test_item_phone_category():
 
 def test_item_not_found_page():
     assert P.parse_item(fixture("item_not_found.html"), NOW) is None
+
+
+def test_item_sale_price_and_delivery():
+    # 2026-12-04: on a sale item.price keeps the old price; the page shows the
+    # sale price, and Avito Delivery shows as the buy-with-delivery button
+    item = P.parse_item(fixture("item_sale_price.html"), NOW)
+    assert item["price"]["amount"] == 5699
+    assert item["price"]["text"] == "5 699 ₽"
+    assert item["price"]["old_amount"] == 5999
+    assert item["price"]["discount"] == "–5%"
+    assert item["is_delivery_available"] is True
+    for name in ("item_car.html", "item_flat_rent.html", "item_vacancy.html"):
+        assert P.parse_item(fixture(name), NOW)["is_delivery_available"] is False
+
+
+def test_item_flat_for_sale_price_per_m2():
+    flat = P.parse_item(fixture("item_flat_sale.html"), NOW)
+    assert flat["price"]["amount"] == 7200000
+    assert flat["price"]["per_unit_amount"] == 157549
+    assert flat["price"]["per_unit_text"] == "157 549 ₽ за м²"
+    assert flat["property_check"]["findings"][0] == {"text": "1 собственник", "is_ok": True}
 
 
 # ---- sellers ---------------------------------------------------------------------------------
@@ -616,3 +654,86 @@ def test_seller_reviews_by_key(monkeypatch):
     monkeypatch.setattr(api.fetch, "fetch_seller_ads", lambda *a, **k: {"status": "incorrect-data"})
     with pytest.raises(fetch.AvitoNotFound):
         api._seller_reviews({"kind": "key", "id": "0" * 32}, "newest", None, 1)
+
+
+# ---- search links (2026-12-05) ---------------------------------------------------------------
+
+def test_refs_search_link_codes_decode_to_the_sites_own_params():
+    # every filter code the site writes in its category facets, next to the
+    # params it stands for (the path code holds the params of its own path;
+    # the facets list a few more that ride in `f` only)
+    checked = 0
+    for name in ("search_flats_spb_sale.json", "search_flats_spb_rent.json", "search_bmw_moscow.json"):
+        def walk(node):
+            nonlocal checked
+            if isinstance(node, dict):
+                url, params = node.get("url"), node.get("params")
+                match = re.search(r"-(AS[A-Za-z0-9~_]{4,})(?:[?#]|$)", url or "")
+                if match and isinstance(params, dict) and params and all(isinstance(v, int) for v in params.values()):
+                    pairs, price = refs.decode_filter_code(match.group(1))
+                    decoded = {k[len("params["):-1]: int(v) for k, v in pairs}
+                    assert decoded.items() <= {k: v for k, v in params.items()}.items(), (url, params)
+                    checked += 1
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+        walk(fixture(name).get("rubricators"))
+    assert checked > 100
+
+
+def test_refs_search_link_code_forms():
+    # the codes the site echoed for searches we sent (2026-12-05)
+    assert refs.decode_filter_code("ASgBAgICAkSSA8gQ8AeQUg") == (
+        [("params[201]", "1060"), ("params[504]", "5256")], (None, None))
+    pairs, price = refs.decode_filter_code(
+        "ASgBAQECAkSSA8gQ8AeQUgFAzAg0jlmQWZJZAUXGmgwZeyJmcm9tIjozMDAwMCwidG8iOjcwMDAwfQ")
+    assert pairs == [("params[201]", "1060"), ("params[504]", "5256"), ("params[550][]", "5703"),
+                     ("params[550][]", "5704"), ("params[550][]", "5705")]
+    assert price == (30000, 70000)
+    pairs, price = refs.decode_filter_code(
+        "ASgBAQECAUSwsxT~oY8DAUDgtg005Jco9Jcotr6wFQFF_ikYeyJmcm9tIjpudWxsLCJ0byI6NTAwMDB9")
+    assert ("params[110000][]", "329202") in pairs and ("params[2687][to]", "50000") in pairs
+    assert price == (None, None)
+    assert refs.decode_filter_code("ASgCAgECAUXGmgwdeyJmcm9tIjoxMDAwMDAwLCJ0byI6MjAwMDAwMH0") == ([], (1000000, 2000000))
+    for bad in ("bmw", "ASgBAgICAkSSA8gQ8Ae", "AQID"):
+        with pytest.raises(ValueError):
+            refs.decode_filter_code(bad)
+
+
+def test_refs_parse_search_link():
+    link = refs.parse_search_link(
+        "https://www.avito.ru/sankt-peterburg/kvartiry/sdam/na_dlitelnyy_srok-ASgBAgICAkSSA8gQ8AeQUg"
+        "?pmax=60000&f=ASgBAQICAkSSA8gQ8AeQUgFAzAgUjlk&s=104&user=1&i=1&context=H4sIAAAA&metro=2-5")
+    assert link["location"] == {"id": 653240} and link["category"] == {"slug": "kvartiry"}
+    assert link["filters"] == [("params[201]", "1060"), ("params[504]", "5256"), ("params[550][]", "5703")]
+    assert (link["price_min"], link["price_max"]) == (None, 60000)
+    assert (link["sort"], link["seller_type"], link["with_photos_only"]) == ("newest", "private", True)
+    assert link["unread"] == ["metro"]
+    words = refs.parse_search_link("https://www.avito.ru/moskva?q=iphone+15&d=1")
+    assert (words["query"], words["category"], words["delivery_only"]) == ("iphone 15", None, True)
+    for bad in ("https://www.avito.ru/moskva/avtomobili/bmw_x5_7726049894", "https://www.avito.ru/brands/x",
+                "moskva", "https://www.ozon.ru/category/x"):
+        with pytest.raises(ValueError):
+            refs.parse_search_link(bad)
+
+
+def test_search_link_filters_reach_the_search(monkeypatch):
+    sent = {}
+
+    def fake_search(query, page):
+        sent["query"] = list(query)
+        return fixture("search_flats_spb_rent.json")
+
+    monkeypatch.setattr(api.fetch, "fetch_search", fake_search)
+    link = refs.parse_search_link(
+        "https://www.avito.ru/sankt-peterburg/kvartiry/sdam/na_dlitelnyy_srok-ASgBAgICAkSSA8gQ8AeQUg"
+        "?f=ASgBAQICAkSSA8gQ8AeQUgFAzAgUjlk&pmax=60000")
+    # the `filters` param beside the link wins for its attribute (550: 2 rooms, not 1)
+    api._search(None, None, {"id": 24}, None, None, [("params[550]", "5704")], None, None, None, None, None,
+                "relevance", 1, link=link)
+    assert ("locationId", 653240) in sent["query"] and ("categoryId", 24) in sent["query"]
+    assert ("pmax", 60000) in sent["query"]
+    assert ("params[201]", "1060") in sent["query"] and ("params[504]", "5256") in sent["query"]
+    assert ("params[550]", "5704") in sent["query"] and ("params[550][]", "5703") not in sent["query"]

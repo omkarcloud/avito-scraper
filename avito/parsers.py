@@ -6,12 +6,16 @@ Russian residential exit on 2026-10-24 (plus the proof-of-work page from
 
   search_*.json.gz         /web/1/js/items (cars, flats page 2, vacancies,
                            a filtered Toyota search, a no-match query, the
-                           services root category's "vertical" landing)
+                           services root category's "vertical" landing;
+                           2026-12-04: flats for sale and for rent in the
+                           newer card layout)
   item_*.html.gz           ad pages: car (dealer, market estimate, options),
                            long-term rental flat (house / rent terms / rules,
                            Rosreestr check), vacancy (job posting), phone,
                            a closed ad, the /not-found page an unknown id
-                           redirects to (it also carries the category tree)
+                           redirects to (it also carries the category tree);
+                           2026-12-04: a sale item (sale price, Avito
+                           Delivery) and a flat for sale (price per m²)
   seller_*.html.gz         public profiles: a shop, a person (/brands/i<id>),
                            a private profile by key (/user/<key>/profile),
                            an unknown profile, and a real profile served
@@ -274,16 +278,28 @@ def _step_payloads(iva, name):
             for s in _list(_dict(iva).get(name))]
 
 
+def per_unit_price(text):
+    """The site's price per unit of area ('233 793 ₽ за м²', '120 000 ₽ за сотку')
+    -> (233793, '233 793 ₽ за м²'); (None, None) when there is none."""
+    text = _clean(text) if isinstance(text, str) else None
+    if not text:
+        return None, None
+    return _int(text), text
+
+
 def _card_price(item):
     detailed = _dict(item.get("priceDetailed"))
     shown = None
     monthly = None
+    per_unit = item.get("normalizedPrice")
     has_discount_icon = False
     has_delivery = False
     sale = {}
     for component, payload in _step_payloads(item.get("iva"), "PriceStep"):
         if component == "price":
             shown = _dict(payload.get("priceDetailed")) or shown
+            # flats for sale: "233 793 ₽ за м²" under the price
+            per_unit = payload.get("normalizedPrice") or per_unit
         elif component == "auto-monthly-payment":
             monthly = _int(payload.get("value"))
         elif component in ("discount-icon", "discount", "saleIcon"):
@@ -310,6 +326,7 @@ def _card_price(item):
     has_discount = has_discount_icon or bool(shown.get("stringWithoutDiscount"))
     old = (_int(item.get("priceWithoutDiscount")) or _int(shown.get("stringWithoutDiscount"))
            or _int(sale.get("old_string")))
+    per_unit_amount, per_unit_text = per_unit_price(per_unit)
     price = {
         "amount": amount,
         "currency": refs.CURRENCY if amount is not None else None,
@@ -319,6 +336,8 @@ def _card_price(item):
         "old_amount": old if old != amount else None,
         "discount_percent": _int(item.get("discountPercent")) or _int(sale.get("percent")),
         "monthly_payment": monthly,
+        "per_unit_amount": per_unit_amount,
+        "per_unit_text": per_unit_text,
         "was_lowered": bool(shown.get("wasLowered") or detailed.get("wasLowered")),
     }
     return price, has_delivery
@@ -402,6 +421,11 @@ def parse_card(item):
     for step in ("SparePartsParamsStep",):
         for component, payload in _step_payloads(iva, step):
             params_summary = params_summary or _clean(payload.get("text") or payload.get("value"))
+    # flats in the newer card layout keep the same line in two realty steps:
+    # "Сдан 3 кв. 2026 · От застройщика", "Залог 100 000 ₽ · Без комиссии · ЖКУ …"
+    realty = [text for step in ("RealtyDetailsStep", "RealtyRentalTermsStep")
+              for _, payload in _step_payloads(iva, step) for text in [_clean(payload.get("text"))] if text]
+    params_summary = params_summary or (" · ".join(realty) or None)
     price_list = []
     for component, payload in _step_payloads(iva, "PriceListStep"):
         for row in _list(payload.get("valuesAll") or payload.get("values")):
@@ -772,7 +796,17 @@ def parse_item(page, now=None):
     images = [largest_image(i) for i in _list(item.get("imageUrls"))]
     images = [i for i in images if i]
     video = _dict(item.get("video")) or _dict(buyer.get("nativeVideo"))
-    amount = _int(item.get("price")) if formatted.get("isHasValue", True) else None
+    # On a sale item.price keeps the price before it ("5 999"); the page shows
+    # formattedPrice.value ("5 699 ₽", oldString "5 999", saleDiscount "–5%").
+    shown = formatted.get("value")
+    shown = _int(shown) if isinstance(shown, (int, float)) and not isinstance(shown, bool) and shown > 0 else None
+    amount = (shown or _int(item.get("price"))) if formatted.get("isHasValue", True) else None
+    discount = formatted.get("discount") if isinstance(formatted.get("discount"), str) else formatted.get("saleDiscount")
+    per_unit_amount, per_unit_text = per_unit_price(price_dto.get("normalizedPrice"))
+    # Avito Delivery: the page's buy-with-delivery button (deliveryInfo is gone from newer pages)
+    delivery = (_dict(item.get("deliveryInfo")).get("isDelivery")
+                or _dict(buyer.get("safeDealDesktop")).get("deliveryButtonEnabled")
+                or _dict(item.get("sellerAddressInfo")).get("isWithDelivery"))
     groups = {}
     for key, block in (("house", item.get("houseParams")), ("rent_terms", item.get("rentTermsParams")),
                        ("rules", item.get("rulesParams")), ("conditions", item.get("conditionParams")),
@@ -829,7 +863,9 @@ def parse_item(page, now=None):
             "text": _clean(formatted.get("formatedString")) or _clean(buyer.get("priceString")),
             "unit": _clean(formatted.get("postfix")),
             "old_amount": _int(formatted.get("oldString")),
-            "discount": _clean(formatted.get("discount")) if isinstance(formatted.get("discount"), str) else None,
+            "discount": _clean(discount) if isinstance(discount, str) else None,
+            "per_unit_amount": per_unit_amount,
+            "per_unit_text": per_unit_text,
             "was_lowered": bool(formatted.get("isWasLowered")),
             "deposit_and_commission": _clean(price_dto.get("depositCommission")),
         },
@@ -869,7 +905,7 @@ def parse_item(page, now=None):
         "vehicle_type": _clean(item.get("vehicleType")),
         "property_check": _property_check(buyer),
         "job": _job_posting(buyer),
-        "is_delivery_available": bool(_dict(item.get("deliveryInfo")).get("isDelivery")),
+        "is_delivery_available": bool(delivery),
         # the day only: the page renders its time in the visitor's zone (parse_ru_day)
         "listed_date": parse_ru_day(item.get("sortFormatedDate"), now),
         "expires_at": iso_from_seconds(item.get("finishTime")),

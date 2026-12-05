@@ -31,8 +31,10 @@ Identifier shapes (research 2026-10-23/24):
               or an avito.ru listing link (the slug is its second path
               segment). Slugs resolve through the site's category tree.
 """
+import base64
+import json
 import re
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 SITE = "https://www.avito.ru"
 ALL_RUSSIA_ID = 621540
@@ -303,4 +305,187 @@ def parse_filters(value):
             out.append((f"params[{attr}]", values[0]))
         else:
             out.extend((f"params[{attr}][]", v) for v in values)
+    return out
+
+
+# ---- search links ---------------------------------------------------------------------
+# A search link carries its filters in a code: at the end of the path
+# (/sankt-peterburg/kvartiry/sdam/na_dlitelnyy_srok-ASgBAgICAkSSA8gQ8AeQUg) and in
+# the `f` query param, which repeats the path's filters and adds the rest. The
+# code is base64 (`~` and `_` for the last two digits) of the site's own
+# compact form, read 2026-12-05 from 1,200 codes the site writes next to their
+# params in its search answers, and from the links it echoes for searches we
+# sent (avito/fixtures/search_flats_spb_*.json.gz, test_refs_search_link_*):
+#
+#   01 28 P L J X        a header: one byte per kind of section that may follow,
+#                        01 present / 02 absent: P pairs, L lists, J JSON values,
+#                        X a kind never seen (a code that has it is refused)
+#   n 44  (a v)*n        n pairs: attribute a = value v      -> params[a]=v
+#   n 40  (a h v*k)*n    n lists: attribute a, h = k << 4 | 4,
+#                        then its k values                   -> params[a][]=v, ...
+#   n 45  (a len j)*n    n JSON values of len bytes: a range {"from":x,"to":y}
+#                        -> params[a][from] / [to]; a text   -> params[a]=text
+#
+# Numbers are zigzag varints (1060 is written c8 10). The price is a JSON range
+# on attribute 100003 that the search takes as pmin / pmax instead.
+PRICE_ATTRIBUTE = 100003
+_SECTION_TAGS = (0x44, 0x40, 0x45)
+_LINK_CODE_RE = re.compile(r"-(AS[A-Za-z0-9~_]{4,})$")
+# The query params of a search link the search takes as they are, and the ones
+# that change nothing in the results (tracking, paging, display).
+_LINK_FLAGS = {"i": "with_photos_only", "d": "delivery_only", "bt": "title_only"}
+LINK_IGNORED_KEYS = frozenset({"context", "p", "cd", "localPriority", "searchRadius", "presentationType",
+                               "page_from", "src", "s_trg", "from", "iid", "slocation"})
+LINK_READ_KEYS = frozenset({"q", "f", "pmin", "pmax", "s", "user", "radius", *_LINK_FLAGS})
+
+
+def _varint(data, i):
+    value, shift = 0, 0
+    while True:
+        if i >= len(data):
+            raise ValueError("cut short")
+        byte = data[i]
+        i += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            return value, i
+
+
+def _signed(data, i):
+    value, i = _varint(data, i)
+    return (value >> 1) ^ -(value & 1), i
+
+
+def decode_filter_code(code):
+    """A link's filter code ('ASgBAgICAkSSA8gQ8AeQUg') -> (pairs, price):
+    the (query key, value) pairs /web/1/js/items takes, in the code's order,
+    and the price range as (min, max) (None for an open end). ValueError when
+    the code is not in the form described above."""
+    text = str(code).strip().replace("~", "+").replace("_", "/").replace("-", "+")
+    try:
+        data = base64.b64decode(text + "=" * (-len(text) % 4))
+    except Exception:
+        raise ValueError(f"'{code}' is not a filter code")
+    if len(data) < 6 or data[0] != 0x01 or data[1] != 0x28 or any(b not in (1, 2) for b in data[2:6]):
+        raise ValueError(f"'{code}' is not a filter code this API reads")
+    if data[5] == 1:
+        raise ValueError(f"'{code}' holds a kind of filter this API does not read")
+    present = [tag for tag, flag in zip(_SECTION_TAGS, data[2:5]) if flag == 1]
+    pairs, price = [], [None, None]
+    i = 6
+    try:
+        for tag in present:
+            count, i = _varint(data, i)
+            if i >= len(data) or data[i] != tag:
+                raise ValueError("section out of order")
+            i += 1
+            for _ in range(count):
+                attr, i = _signed(data, i)
+                if tag == 0x44:
+                    value, i = _signed(data, i)
+                    pairs.append((f"params[{attr}]", str(value)))
+                elif tag == 0x40:
+                    head, i = _varint(data, i)
+                    if head & 0x0F != 4:
+                        raise ValueError("unknown list")
+                    for _ in range(head >> 4):
+                        value, i = _signed(data, i)
+                        pairs.append((f"params[{attr}][]", str(value)))
+                else:
+                    size, i = _varint(data, i)
+                    raw = data[i:i + size]
+                    i += size
+                    value = json.loads(raw.decode("utf-8"))
+                    if isinstance(value, dict):
+                        low, high = value.get("from"), value.get("to")
+                        if attr == PRICE_ATTRIBUTE:
+                            price = [low, high]
+                            continue
+                        if low is not None:
+                            pairs.append((f"params[{attr}][from]", str(low)))
+                        if high is not None:
+                            pairs.append((f"params[{attr}][to]", str(high)))
+                    elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                        pairs.append((f"params[{attr}]", str(value)))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise ValueError(f"'{code}' is not a filter code this API reads ({e})")
+    return pairs, (price[0], price[1])
+
+
+def _attribute(key):
+    match = re.match(r"^params\[(\d+)\]", key)
+    return match.group(1) if match else key
+
+
+def merge_filters(*groups):
+    """Filter pairs from several sources (a link's path code, its `f`, the
+    `filters` param), later groups winning per attribute; each pair once."""
+    out = []
+    for pairs in groups:
+        attributes = {_attribute(key) for key, _ in pairs or []}
+        out = [pair for pair in out if _attribute(pair[0]) not in attributes]
+        for pair in pairs or []:
+            if pair not in out:
+                out.append(tuple(pair))
+    return out
+
+
+def _int_or_none(value):
+    try:
+        number = int(float(str(value).replace(" ", "")))
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def parse_search_link(value):
+    """An avito.ru search or category link -> what runs the same search:
+    {location, category, query, filters, price_min, price_max, sort,
+    seller_type, with_photos_only, delivery_only, title_only, radius,
+    unread} (location and category as resolve_location / resolve_category
+    give them; unread = the link's query params the search does not take).
+    ValueError for another host, an ad or profile link, or a filter code
+    that is not in the site's form."""
+    value = (value or "").strip()
+    if len(value) > 2000:
+        raise ValueError("A search link is at most 2,000 characters.")
+    if not _is_link(value):
+        raise ValueError("Must be an avito.ru search or category link "
+                         "(https://www.avito.ru/sankt-peterburg/kvartiry/sdam-ASgBAgICAUSSA8gQ).")
+    segments, parsed = _parse_link(value)
+    if not segments or segments[0] in _NON_LOCATION_SEGMENTS:
+        raise ValueError("Must be an avito.ru search or category link, not a profile or a site page.")
+    if _PATH_ITEM_RE.search(segments[-1]) or ITEM_ID_RE.match(segments[-1]):
+        raise ValueError("That is an ad link: /avito/ads/details reads an ad.")
+    query = dict(parse_qsl(parsed.query, keep_blank_values=False))
+    codes = []
+    match = _LINK_CODE_RE.search(segments[-1])
+    if match:
+        codes.append(match.group(1))
+    if query.get("f"):
+        codes.append(query["f"])
+    pairs, price = [], (None, None)
+    for code in codes:
+        decoded, code_price = decode_filter_code(code)
+        pairs = merge_filters(pairs, decoded)
+        price = (code_price[0] if code_price[0] is not None else price[0],
+                 code_price[1] if code_price[1] is not None else price[1])
+    sort = SORT_NAMES.get(query.get("s", ""))
+    seller_type = {code: name for name, code in SELLER_TYPES.items()}.get(query.get("user", ""))
+    radius = _int_or_none(query.get("radius"))
+    out = {
+        "location": resolve_location(value),
+        "category": resolve_category(value) if len(segments) >= 2 else None,
+        "query": (query.get("q") or "").strip() or None,
+        "filters": pairs,
+        "price_min": _int_or_none(query.get("pmin")) if query.get("pmin") else _int_or_none(price[0]),
+        "price_max": _int_or_none(query.get("pmax")) if query.get("pmax") else _int_or_none(price[1]),
+        "sort": None if sort == "relevance" else sort,
+        "seller_type": seller_type,
+        "radius": radius or None,
+        "unread": sorted(key for key in query if key not in LINK_READ_KEYS and key not in LINK_IGNORED_KEYS),
+    }
+    for key, name in _LINK_FLAGS.items():
+        out[name] = query.get(key) == "1"
     return out
