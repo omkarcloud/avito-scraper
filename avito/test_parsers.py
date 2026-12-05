@@ -486,10 +486,35 @@ def test_seller_person_and_private_profile():
     assert private["rating"]["distribution"]["1"] == 3
 
 
+UNKNOWN_PROFILE = '{"result":{"message":"Пользователь не найден"},"status":"not-found"}'
+
+
 def test_seller_not_found():
     assert P.parse_seller_page(fixture("seller_not_found.html")) is None
-    assert fetch._SELLER_NOT_FOUND_RE.search(fixture("seller_not_found.html"))
-    assert not fetch._SELLER_NOT_FOUND_RE.search(fixture("seller_shop.html"))
+    unknown = json.loads(UNKNOWN_PROFILE)
+    assert P.profile_key(unknown) is None and P.parse_seller_profile(unknown) is None
+
+
+def test_seller_profile_json():
+    # 2026-12-05: the profile page came back without its state on 10 loads in
+    # 11, so the record is read from the JSON the page's app renders (the
+    # page's initData), the catalog's category tree (its searchData) and the
+    # first ratings block (its reviewsData)
+    profile = fixture("seller_profile_shop.json")
+    assert P.profile_key(profile) == "fb6e01314a92d1147c6e24f90ed2e18d"
+    shop = P.parse_seller_profile(profile, fixture("seller_profile_catalog.json"),
+                                  fixture("seller_profile_reviews.json"))
+    assert set(shop) == set(P.parse_seller_page(fixture("seller_shop.html")))
+    assert shop["slug"] == "americanauto" and shop["type"] == "company"
+    assert shop["on_avito_since"] == "2023-01"
+    assert shop["rating"] == {"score": 5.0, "reviews_count": 57, "active_reviews_count": 63,
+                              "verdict": "Отличный продавец",
+                              "distribution": {"5": 57, "4": 0, "3": 0, "2": 0, "1": 0}}
+    assert shop["active_ads_count"] == 83 and shop["closed_ads_count"] == 734
+    assert shop["categories"][0]["children"][0] == {"id": 9, "name": "Автомобили", "count": 82, "children": []}
+    assert shop["addresses"][0]["metro"][0]["name"] == "Динамо"
+    assert shop["contact"] == {"has_phone": True, "has_messenger": True, "phone": None}
+    assert "Компания проверена" in shop["badges"] and shop["selections"][0]["title"] == "BMW в наличии"
 
 
 class _Resp:
@@ -498,17 +523,16 @@ class _Resp:
 
 
 def test_state_checks_separate_not_found_from_degraded_pages():
-    # a rendered profile passes; the explicit not-found state is a 404
-    fetch._check_seller(_Resp(fixture("seller_shop.html")), "seller x")
+    # the profile JSON: "ok" passes, the explicit not-found state is a 404
+    with gzip.open(os.path.join(FX, "seller_profile_shop.json.gz"), "rt", encoding="utf-8") as f:
+        fetch._check_profile(_Resp(f.read()), "seller x")
     with pytest.raises(fetch.AvitoNotFound):
-        fetch._check_seller(_Resp(fixture("seller_not_found.html")), "seller x")
-    # the same page served WITHOUT its profile state (site under load) is
-    # retryable, never a 404
-    degraded = fixture("seller_degraded.html")
-    assert "data-mfe-state" in degraded
-    with pytest.raises(fetch.AvitoUpstreamError) as err:
-        fetch._check_seller(_Resp(degraded), "seller x")
-    assert not isinstance(err.value, fetch.AvitoNotFound)
+        fetch._check_profile(_Resp(UNKNOWN_PROFILE), "seller x")
+    # anything else (a page, a cut answer) is retryable, never a 404
+    for text in (fixture("seller_degraded.html"), '{"result":{"type":"extended","value":{"data":'):
+        with pytest.raises(fetch.AvitoUpstreamError) as err:
+            fetch._check_profile(_Resp(text), "seller x")
+        assert not isinstance(err.value, fetch.AvitoNotFound)
     # ads: only the /not-found redirect is a 404
     fetch._check_item(_Resp(fixture("item_car.html")), "ad 1")
     with pytest.raises(fetch.AvitoNotFound):
@@ -596,13 +620,43 @@ def test_category_slug_resolution_uses_plain_nodes(monkeypatch):
 KEY = "fb6e01314a92d1147c6e24f90ed2e18d"
 
 
-def _no_page(*args, **kwargs):
-    raise AssertionError("the profile page must not be fetched for a profile key")
+def _no_profile(*args, **kwargs):
+    raise AssertionError("the profile must not be read for a profile key")
+
+
+def _profile_of(page_name):
+    """The profile JSON a page fixture carries (its loaderData.initData)."""
+    return P.mfe_state(fixture(page_name))["loaderData"]["initData"]
+
+
+def test_seller_record_reads_the_profile_json(monkeypatch):
+    calls = []
+
+    def profile(ref):
+        calls.append(("profile", ref["kind"]))
+        if ref["kind"] == "key":
+            raise fetch.AvitoNotFound("seller not found")
+        return fixture("seller_profile_shop.json")
+
+    monkeypatch.setattr(api.fetch, "fetch_seller_profile", profile)
+    monkeypatch.setattr(api.fetch, "fetch_seller_ads", lambda key, page, limit, **k: calls.append(
+        ("catalog", key, limit, k.get("category_tree"))) or fixture("seller_profile_catalog.json"))
+    monkeypatch.setattr(api.fetch, "fetch_seller_reviews", lambda key, offset, *a, **k: calls.append(
+        ("reviews", key, offset)) or fixture("seller_profile_reviews.json"))
+    # a bare 32-hex: the key's profile first, then the brand slug's
+    record = api._seller_record("hash", "54bb881edd5c998d3204df6256528500")
+    assert record["id"] == KEY and record["rating"]["verdict"] == "Отличный продавец"
+    assert record["categories"][0]["name"] == "Транспорт и запчасти"
+    assert calls == [("profile", "key"), ("profile", "brand"), ("catalog", KEY, 1, True), ("reviews", KEY, 0)]
+    # a profile without a key is an unknown seller
+    monkeypatch.setattr(api.fetch, "fetch_seller_profile", lambda ref: json.loads(UNKNOWN_PROFILE))
+    with pytest.raises(fetch.AvitoNotFound):
+        api._seller_record("brand", "americanauto")
 
 
 def test_seller_ads_by_key_skips_the_profile_page(monkeypatch):
     monkeypatch.setattr(api, "cached_call", lambda ns, data, fn, ttl, **kw: fn(**data))
-    monkeypatch.setattr(api.fetch, "fetch_seller_page", _no_page)
+    monkeypatch.setattr(api.fetch, "fetch_seller_profile", _no_profile)
     monkeypatch.setattr(api.fetch, "fetch_seller_ads", lambda *a, **k: fixture("seller_ads_page1.json"))
     out = api._seller_ads({"kind": "key", "id": KEY}, None, "newest", 1)
     assert out["seller"] == {"id": KEY, "slug": "americanauto",
@@ -622,24 +676,27 @@ def test_seller_ads_unknown_key_is_404_and_hash_falls_back(monkeypatch):
             else fixture("seller_ads_page2.json")
 
     monkeypatch.setattr(api.fetch, "fetch_seller_ads", ads)
-    monkeypatch.setattr(api.fetch, "fetch_seller_page", _no_page)
+    monkeypatch.setattr(api.fetch, "fetch_seller_profile", _no_profile)
+    monkeypatch.setattr(api.fetch, "fetch_seller_reviews", lambda *a, **k: fixture("seller_reviews_page2.json"))
     with pytest.raises(fetch.AvitoNotFound):
         api._seller_ads({"kind": "key", "id": "0" * 32}, None, "relevance", 1)
     # a bare 32-hex that is no key: treated as a private seller's brand slug
-    monkeypatch.setattr(api.fetch, "fetch_seller_page", lambda ref: fixture("seller_private_profile.html"))
+    monkeypatch.setattr(api.fetch, "fetch_seller_profile", lambda ref: _profile_of("seller_private_profile.html"))
     out = api._seller_ads({"kind": "hash", "id": "0" * 32}, None, "relevance", 2)
     assert out["seller"]["id"] == "6f089f8d4dbdc5987c77eb440d7612fe"
-    assert calls == ["0" * 32, "0" * 32, "6f089f8d4dbdc5987c77eb440d7612fe"]
-    # ... and it goes straight to the brand page, not /user/<hex>/profile first
-    pages = []
-    monkeypatch.setattr(api.fetch, "fetch_seller_page", lambda ref: pages.append(ref) or fixture("seller_private_profile.html"))
+    # (the profile read asks the catalog once, for its category tree)
+    assert calls == ["0" * 32, "0" * 32, "6f089f8d4dbdc5987c77eb440d7612fe", "6f089f8d4dbdc5987c77eb440d7612fe"]
+    # ... and it goes straight to the brand profile, not the key's first
+    asked = []
+    monkeypatch.setattr(api.fetch, "fetch_seller_profile",
+                        lambda ref: asked.append(ref) or _profile_of("seller_private_profile.html"))
     api._seller_ads({"kind": "hash", "id": "0" * 32}, None, "relevance", 1)
-    assert pages == [{"kind": "brand", "id": "0" * 32}]
+    assert asked == [{"kind": "brand", "id": "0" * 32}]
 
 
 def test_seller_reviews_by_key(monkeypatch):
     monkeypatch.setattr(api, "cached_call", lambda ns, data, fn, ttl, **kw: fn(**data))
-    monkeypatch.setattr(api.fetch, "fetch_seller_page", _no_page)
+    monkeypatch.setattr(api.fetch, "fetch_seller_profile", _no_profile)
     monkeypatch.setattr(api.fetch, "fetch_seller_reviews", lambda *a, **k: fixture("seller_reviews_page2.json"))
     out = api._seller_reviews({"kind": "key", "id": KEY}, "newest", None, 2)
     assert len(out["results"]) == 25 and out["pagination"]["has_next"] is True

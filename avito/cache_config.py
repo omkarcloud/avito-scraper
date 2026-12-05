@@ -3,7 +3,7 @@ params). Avito is a live classifieds site: ads are bumped, repriced, sold
 and closed all day, so listing data is cached briefly; reference data
 (locations, the category tree) barely moves. The seller endpoints share ONE
 cached profile parse (api._seller), so details + ads + reviews of the same
-seller cost one profile page fetch.
+seller cost one profile read.
 """
 from datetime import timedelta
 
@@ -11,9 +11,9 @@ from datetime import timedelta
 SEARCH_CACHE = timedelta(minutes=30)
 # An ad's price, status and view counters change during the day.
 AD_CACHE = timedelta(hours=1)
-# A seller's profile page (name, rating, counts, profile key) moves slowly,
-# and it is the flakiest surface to fetch (rendered without its state on
-# about half the loads, 2026-10-24), so one good parse is kept half a day.
+# A seller's profile (name, rating, counts, profile key) moves slowly, and
+# one read costs three calls (the profile JSON, its category tree, its first
+# ratings block), so one good parse is kept half a day.
 SELLER_CACHE = timedelta(hours=12)
 # A seller's active ads list changes as they post / close ads.
 SELLER_ADS_CACHE = timedelta(hours=1)

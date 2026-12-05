@@ -50,10 +50,16 @@ x-requested-with: XMLHttpRequest, without it they answer 403):
   ITEM       /<id> -> 301 to the canonical page; the server-rendered page
              carries window.__staticRouterHydrationData. Unknown ids
              redirect to /not-found (HTTP 200).
-  SELLER     /brands/<slug> or /user/<profile key>/profile — server-rendered
-             public profile, state in <script type="mime/invalid"
-             data-mfe-state>; unknown = initData.status "not-found".
+  SELLER     /web/1/domain/<slug>/extended-profile (a brand slug) or
+             /web/3/user/<profile key>/extended-profile — the JSON the
+             public-profile app renders: the same object the profile page
+             (/brands/<slug>, /user/<key>/profile) carries as
+             loaderData.initData, when it renders it. The page came back
+             without it on 10 loads in 11 (2026-12-05; about half on
+             2026-10-24); every JSON answer that day carried it.
+             Unknown = {"status": "not-found"}.
   SELLER ADS /web/1/profile/items?sellerId=<key>&shortcut=active&page&limit
+             (noProfileCategoryTree=false adds the profile's category tree)
   REVIEWS    /web/7/user/<key>/ratings?limit&offset&sortRating&photoOnly
   LOCATIONS  /web/1/slocations?q&limit[&locationId]
   TREE       /not-found — the smallest page (~300 KB) whose header carries
@@ -73,7 +79,7 @@ import os
 import re
 import sys
 import time
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 # Allow direct execution (python avito/fetch.py): flat imports resolve like
 # under the server. Idempotent when imported normally.
@@ -104,14 +110,10 @@ JSON_HEADERS = {
 POW_TITLE = "проверка безопасности"     # "Доступ ограничен: проверка безопасности"
 IP_CAPTCHA_TITLE = "проблема с IP"       # "Доступ ограничен: проблема с IP"
 _TITLE_RE = re.compile(r"<title>([^<]*)</title>", re.I)
-# an unknown profile: the page state's loader answers
-# {"initData":{"result":{"message":"Пользователь не найден"},"status":"not-found"}
-_SELLER_NOT_FOUND_RE = re.compile(r'"initData":\{"result":\{"message":"[^"]*"\},"status":"not-found"')
-# a rendered profile: its loader carries {"initData":{"result":{"type":"extended","value":...}}}.
-# Under load the site serves the SAME page with no initData at all, for real
-# and unknown sellers alike (seen 2026-10-24 from the pod and the Mac) — that
-# is a site-side degradation, retried on a fresh exit, never a 404.
-_SELLER_OK_RE = re.compile(r'"loaderData":\{"initData":\{"result":\{"type":')
+# The profile JSON closes with its status: {"result":{"type":"extended","value":...},"status":"ok"}
+# for a profile, {"result":{"message":"Пользователь не найден"},"status":"not-found"} for an
+# unknown slug or key.
+_PROFILE_STATUS_RE = re.compile(r'"status"\s*:\s*"([a-z\-]+)"\s*}\s*$')
 
 
 class AvitoUpstreamError(UpstreamError):
@@ -328,11 +330,13 @@ def _check_item(resp, label):
         raise AvitoUpstreamError(f"{label}: page without the ad state")
 
 
-def _check_seller(resp, label):
-    if _SELLER_NOT_FOUND_RE.search(resp.text):
+def _check_profile(resp, label):
+    match = _PROFILE_STATUS_RE.search(resp.text)
+    status = match.group(1) if match else None
+    if status == "not-found":
         raise AvitoNotFound(f"{label} not found")
-    if not _SELLER_OK_RE.search(resp.text):
-        raise AvitoUpstreamError(f"{label}: profile page rendered without the profile (site-side degradation)")
+    if status != "ok":
+        raise AvitoUpstreamError(f"{label}: answer without the profile")
 
 
 def _json(resp, label):
@@ -366,12 +370,17 @@ def fetch_item(item_id):
     return resp.text, str(resp.url or "")
 
 
-def fetch_seller_page(ref):
-    """GET a public profile page for a resolved seller ref (kind brand / key)."""
-    path = refs.seller_page_path(ref)
+def fetch_seller_profile(ref):
+    """GET the profile JSON for a resolved seller ref (kind brand / key):
+    {"result": {"type": "extended", "value": {data, widgets, ...}}, "status": "ok"}.
+    An unknown slug or key raises AvitoNotFound."""
+    if ref["kind"] == "key":
+        path = f"/web/3/user/{ref['id']}/extended-profile"
+    else:
+        path = f"/web/1/domain/{quote(ref['id'], safe='')}/extended-profile"
     label = f"seller {ref['id']}"
-    resp = _request("GET", path, label=label, kind="page", check=_check_seller)
-    return resp.text
+    resp = _request("GET", path, label=label, referer=HOST + refs.seller_page_path(ref), check=_check_profile)
+    return _json(resp, label)
 
 
 def _check_seller_ads(resp, label):
@@ -380,11 +389,12 @@ def _check_seller_ads(resp, label):
         raise AvitoUpstreamError(f"{label}: answer without the catalog")
 
 
-def fetch_seller_ads(user_key, page, limit, sort=None, category_id=None):
-    """GET /web/1/profile/items -> JSON (the profile's active ads), or
+def fetch_seller_ads(user_key, page, limit, sort=None, category_id=None, category_tree=False):
+    """GET /web/1/profile/items -> JSON (the profile's active ads; with
+    `category_tree` also its categoryTree with counts), or
     {"status": "incorrect-data"} for a key that names no profile."""
     query = [("categoryId", category_id or 0), ("sellerId", user_key), ("s", sort or "101"),
-             ("page", page), ("limit", limit), ("noProfileCategoryTree", "true"),
+             ("page", page), ("limit", limit), ("noProfileCategoryTree", "false" if category_tree else "true"),
              ("shortcut", "active")]
     label = f"seller {user_key} ads"
     try:

@@ -3,12 +3,12 @@ the schema's loaded kwargs). Every function caches through
 cache.cached_call keyed on its validated params.
 
 Shared upstream reads:
-  * the seller profile page is parsed ONCE per seller (avito.seller):
-    sellers/details returns it, sellers/ads and sellers/reviews take the
-    profile key from it, so a client walking all three pays one page fetch
-    plus the list call it asked for. Given the 32-hex profile key itself,
-    ads and reviews skip the page (the flakiest surface) and call their
-    JSON route directly;
+  * the seller profile is read ONCE per seller (avito.seller: the profile
+    JSON, its category tree, its first ratings block): sellers/details
+    returns it, sellers/ads and sellers/reviews take the profile key from
+    it, so a client walking all three pays one profile read plus the list
+    call it asked for. Given the 32-hex profile key itself, ads and reviews
+    skip the profile and call their JSON route directly;
   * the category tree (avito.category_tree) serves categories/list and
     resolves category slugs for search and seller ads;
   * location names and slugs resolve once (avito.location_name for 7 days,
@@ -232,19 +232,28 @@ def categories_list(**data):
 
 # ---- sellers ---------------------------------------------------------------------------------
 
-def _seller_record(kind, id):
+def _profile(kind, id):
     if kind == "hash":
         # a bare 32-hex value: a profile key, else a private seller's brand slug
         try:
-            page = fetch.fetch_seller_page({"kind": "key", "id": id})
+            return fetch.fetch_seller_profile({"kind": "key", "id": id})
         except fetch.AvitoNotFound:
-            page = fetch.fetch_seller_page({"kind": "brand", "id": id})
-    else:
-        page = fetch.fetch_seller_page({"kind": kind, "id": id})
-    record = parsers.parse_seller_page(page)
-    if record is None:
+            kind = "brand"
+    return fetch.fetch_seller_profile({"kind": kind, "id": id})
+
+
+def _seller_record(kind, id):
+    # The record is read from the JSON the profile page's app renders, plus
+    # the catalog's category tree and the first ratings block (the page's
+    # other two objects): the page itself came back without its state on 10
+    # loads in 11 (2026-12-05).
+    profile = _profile(kind, id)
+    key = parsers.profile_key(profile)
+    if key is None:
         raise fetch.AvitoNotFound(f"seller {id} not found")
-    return record
+    catalog = fetch.fetch_seller_ads(key, 1, 1, category_tree=True)
+    reviews = fetch.fetch_seller_reviews(key, 0, REVIEWS_PAGE_SIZE, refs.REVIEW_SORTS["newest"])
+    return parsers.parse_seller_profile(profile, catalog, reviews)
 
 
 def _seller(seller):
@@ -294,9 +303,8 @@ def _ads_pagination(page, total):
 
 def _seller_ads(seller, category, sort, page):
     category_id = resolve_category(category)
-    # A profile key goes straight to the catalog JSON: the profile page is
-    # the flakiest surface (rendered without its state on ~half the loads,
-    # 2026-10-24) and is only needed to turn a slug into a key.
+    # A profile key goes straight to the catalog JSON: the profile (three
+    # calls) is only needed to turn a slug into a key.
     if seller["kind"] in ("key", "hash"):
         payload = fetch.fetch_seller_ads(seller["id"], page, SELLER_ADS_PAGE_SIZE, refs.SORTS[sort], category_id)
         if not (isinstance(payload, dict) and payload.get("status") == "incorrect-data"):

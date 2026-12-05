@@ -20,6 +20,10 @@ Russian residential exit on 2026-10-24 (plus the proof-of-work page from
                            a private profile by key (/user/<key>/profile),
                            an unknown profile, and a real profile served
                            without its state (the site's degraded render)
+  seller_profile_*.json.gz 2026-12-05, the same shop as JSON: the profile
+                           (/web/1/domain/<slug>/extended-profile), its
+                           catalog with the category tree, its first ratings
+                           block
   seller_ads_page*.json.gz /web/1/profile/items pages 1 (50) and 2 (29)
   seller_reviews_*.json.gz /web/7/user/<key>/ratings (newest page 2, negative first)
   locations_*.json.gz      /web/1/slocations
@@ -1017,7 +1021,34 @@ def parse_seller_page(page):
     state = mfe_state(page)
     if not state:
         raise ParseError("no profile state on the page")
-    loader = _dict(state.get("loaderData"))
+    return _seller_record(_dict(state.get("loaderData")))
+
+
+def profile_key(profile):
+    """The profile key of a profile JSON answer; None for an unknown profile."""
+    profile = _dict(profile)
+    if profile.get("status") == "not-found":
+        return None
+    data = _dict(_dict(_dict(profile.get("result")).get("value")).get("data"))
+    return data.get("profileUserHash") or _dict(data.get("analyticParams")).get("userHash") or None
+
+
+def parse_seller_profile(profile, catalog=None, reviews=None):
+    """The profile JSON (/web/1/domain/<slug>/extended-profile or
+    /web/3/user/<key>/extended-profile), the profile catalog asked with its
+    category tree (/web/1/profile/items) and the first ratings block -> the
+    seller record. They are the three objects the profile page carries as
+    initData, searchData and reviewsData. None for an unknown profile."""
+    catalog = _dict(catalog)
+    return _seller_record({
+        "initData": profile,
+        "searchData": {"profileCatalog": {"categories": catalog.get("categoryTree"),
+                                          "totalCount": catalog.get("totalCount")}},
+        "reviewsData": reviews,
+    })
+
+
+def _seller_record(loader):
     init = _dict(loader.get("initData"))
     if init.get("status") == "not-found":
         return None
